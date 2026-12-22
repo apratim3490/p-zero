@@ -275,9 +275,7 @@ function splitter(){
       for(let k=0;k<4;k++){const G=g[k];let any=0;for(let i=0;i<N;i++){const w=G[band[i<=N/2?i:N-i]];any+=w;x[i]=re[i]*w;y[i]=im[i]*w}
         if(!any)continue;fft(x,y,1);const[ol,or]=out[k];for(let i=0;i<N;i++){const z=p+i;if(z>=0&&z<len){const w=win[i]/(1.5*N);ol[z]+=x[i]*w;or[z]+=y[i]*w}}}}
     const F=1100;for(const o of out)for(const c of o)for(let i=0;i<F;i++){c[i]*=i/F;c[len-1-i]*=i/F}
-    // loudness of each build-up stage, so a quiet dholak is still easy to hear
-    const rm=k=>{let s=0;for(let i=0;i<len;i+=3){let a=0;for(let j=0;j<k;j++)a+=out[j][0][i]+out[j][1][i];s+=a*a/4}return Math.sqrt(s/(len/3))},solo=out.map(o=>{let s=0;for(let i=0;i<len;i+=3)s+=(o[0][i]+o[1][i])**2/4;return Math.sqrt(s/(len/3))});
-    postMessage({out,mix:[1,2,3,4].map(rm),solo,r:best,off},out.flat().map(c=>c.buffer))}
+    postMessage({out,r:best,off},out.flat().map(c=>c.buffer))}
 }
 let wk; const split=msg=>new Promise((ok,no)=>{wk?.terminate();wk=new Worker(URL.createObjectURL(new Blob(['('+splitter+')()'],{type:'text/javascript'})));wk.onmessage=e=>e.data.err?no(Error(e.data.err)):ok(e.data);wk.onerror=e=>no(Error(e.message||'worker'));wk.postMessage(msg,[msg.L.buffer,msg.R.buffer])});
 
@@ -300,27 +298,28 @@ async function prepare(s,me){
 /* ---------- playback ---------- */
 let ctx,nodes,parts,srcs=null,t0=0,raf=0,solo=-1;
 function audio(){
-  if(ctx)return;ctx=new(window.AudioContext||window.webkitAudioContext)();
+  if(ctx)return;const A=window.AudioContext||window.webkitAudioContext;
+  try{ctx=new A({sampleRate:SR,latencyHint:'playback'})}catch{ctx=new A()}   // same rate as the clip: no resampling on the way out
   try{navigator.audioSession.type='playback'}catch{}
-  const comp=ctx.createDynamicsCompressor();comp.threshold.value=-8;comp.ratio.value=8;comp.attack.value=.004;comp.release.value=.16;comp.connect(ctx.destination);
-  const master=ctx.createGain();master.connect(comp);
+  const master=ctx.createGain();master.connect(ctx.destination);
   const chan=()=>{const g=ctx.createGain(),a=ctx.createAnalyser();a.fftSize=1024;g.gain.value=0;g.connect(a);a.connect(master);return{g,a}};
-  const lp=[0,1].map(()=>{const f=ctx.createBiquadFilter();f.type='lowpass';f.Q.value=.8;return f});lp[0].connect(lp[1]);
-  nodes={master,ch:[chan(),chan(),chan(),chan(),chan()],lp};lp[1].connect(nodes.ch[4].g);
+  nodes={master,ch:[chan(),chan(),chan(),chan(),chan()]};
 }
 const stage=()=>G.done?4:Math.min(G.g.length,4);          // 0 beat … 3 hum, 4 voice (the clue adds no sound)
 function mix(){
   if(!nodes||!parts)return;const k=stage(),t=ctx.currentTime,set=(p,v)=>p.setTargetAtTime(v,t,.015);
   const on=[1,k>=1,k>=2,k>=4,k===3].map(Number);
-  let lvl=parts.mix[Math.min(k,3)];if(k===3)lvl=parts.mix[2];
-  if(solo>=0){for(let j=0;j<5;j++)if(j!==solo&&!(solo===3&&j===4))on[j]=0;lvl=parts.solo[solo]}
-  nodes.lp.forEach(f=>f.frequency.value=G.song.cut);
-  on.forEach((v,j)=>set(nodes.ch[j].g.gain,v*(j===4?1.5:1)));set(nodes.master.gain,Math.min(9,.17/(lvl+1e-6)));
+  let v=parts.mix[k];
+  if(solo>=0){for(let j=0;j<5;j++)if(j!==solo&&!(solo===3&&j===4))on[j]=0;v=parts.solo[solo===3&&k===3?4:solo]}
+  on.forEach((x,j)=>set(nodes.ch[j].g.gain,x));set(nodes.master.gain,v);
 }
+// volume for a set of parts: even loudness, never boosted past 4x, never past full scale (that is what distorts)
+function level(bufs,idx){let e=0,pk=1e-6;const n=bufs[0].length;for(let c=0;c<2;c++){const d=idx.map(j=>bufs[j].getChannelData(c));for(let i=0;i<n;i++){let x=0;for(const y of d)x+=y[i];e+=x*x;if(x<0)x=-x;if(x>pk)pk=x}}return Math.min(4,.16/(Math.sqrt(e/n/2)+1e-6),.94/pk)}
+async function hum(v,cut){const c=new OfflineAudioContext(2,v.length,SR),s=c.createBufferSource(),f=[0,1].map(()=>{const f=c.createBiquadFilter();f.type='lowpass';f.Q.value=.8;f.frequency.value=cut;return f}),g=c.createGain();g.gain.value=1.5;s.buffer=v;s.connect(f[0]);f[0].connect(f[1]);f[1].connect(g);g.connect(c.destination);s.start();return c.startRendering()}
 function stop(){if(srcs){srcs.forEach(s=>{s.onended=null;try{s.stop()}catch{}});srcs=null}cancelAnimationFrame(raf);$('prog').style.width='0';document.querySelectorAll('.m .body').forEach(b=>b.style.transform='');btn()}
 function start(){
   if(!parts)return;audio();ctx.resume();stop();mix();t0=ctx.currentTime+.06;
-  srcs=parts.bufs.map((b,j)=>{const s=ctx.createBufferSource();s.buffer=b;s.connect(nodes.ch[j].g);if(j===3)s.connect(nodes.lp[0]);s.start(t0);return s});
+  srcs=parts.bufs.map((b,j)=>{const s=ctx.createBufferSource();s.buffer=b;s.connect(nodes.ch[j].g);s.start(t0);return s});
   srcs[0].onended=stop;btn();tick();
 }
 const still=matchMedia('(prefers-reduced-motion:reduce)'),buf=new Float32Array(1024),body=[1,2,3,4].map(i=>document.querySelector('#m'+i+' .body')),lv=[0,0,0,0];
@@ -353,7 +352,9 @@ function fresh(){
 async function load(){
   const me=++job;stop();parts=null;state='load';btn();$('line').textContent='Tuning up';
   try{const r=await prepare(G.song,me);if(me!==job)return;
-    parts={mix:r.mix,solo:r.solo,r:r.r,off:r.off,bufs:r.out.map(([l,x])=>{const b=new AudioBuffer({length:l.length,numberOfChannels:2,sampleRate:SR});b.copyToChannel(l,0);b.copyToChannel(x,1);return b})};
+    const bufs=r.out.map(([l,x])=>{const b=new AudioBuffer({length:l.length,numberOfChannels:2,sampleRate:SR});b.copyToChannel(l,0);b.copyToChannel(x,1);return b});
+    bufs.push(await hum(bufs[3],G.song.cut));if(me!==job)return;
+    parts={bufs,r:r.r,off:r.off,mix:[[0],[0,1],[0,1,2],[0,1,2,4],[0,1,2,3]].map(i=>level(bufs,i)),solo:[0,1,2,3,4].map(j=>level(bufs,[j]))};
     state='ready';btn();line()}
   catch(e){if(me!==job)return;console.warn('load failed',e);
     if(e.message==='changed'&&mode==='u'){fresh();draw();return load()}
